@@ -79,6 +79,38 @@ struct NeverFinishingLifecycleService: Service, Sendable {
 
 struct ExecuteFailed: Error {}
 
+/// Shared flags for the interrupt tests: whether `execute(with:)` has
+/// started, and whether it observed cancellation.
+private final class InterruptProbe: Sendable {
+    let started = Mutex(false)
+    let interrupted = Mutex(false)
+}
+
+/// A `.task` lifecycle service that returns as soon as `execute(with:)`
+/// has started. Its return makes the group gracefully shut the
+/// still-running command down — the same path a SIGINT/SIGTERM takes
+/// through the group, without needing to deliver a real signal to the
+/// test process.
+private struct StartThenFinishService: Service, Sendable {
+    let probe: InterruptProbe
+    func run() async throws {
+        while !(probe.started.withLock { $0 }) {
+            try await Task.sleep(for: .milliseconds(5), clock: .continuous)
+        }
+    }
+}
+
+/// Records whether its task was already cancelled when `shutdown()` began —
+/// so a test can tell a patient graceful drain (not cancelled) from an
+/// abrupt cancel-drain (cancelled on entry).
+private final class CancellationObservingShutdownService: ManagedService, @unchecked Sendable {
+    let cancelledAtShutdown = Mutex<Bool?>(nil)
+    func start() async throws {}
+    func shutdown() async {
+        cancelledAtShutdown.withLock { $0 = Task.isCancelled }
+    }
+}
+
 // MARK: - Capturing logger
 
 private final class ErrorLog: Sendable {
@@ -421,5 +453,130 @@ struct CommandShutdownBudgetTests {
                 "got \(String(describing: thrown.withLock { $0 }))")
         #expect("\(timedOut.map { "\($0)" } ?? "")".contains("bound-test-stuck"),
                 "the description ArgumentParser prints names the service")
+    }
+}
+
+// MARK: - Signal / graceful-shutdown forwarding to a running command
+
+@Suite("A running task command stops when the group shuts down", .timeLimit(.minutes(1)))
+struct CommandInterruptTests {
+
+    @Test("A graceful shutdown cancels a still-running execute(with:); run() throws CommandInterruptedError and the graph still drains")
+    func runningExecuteIsCancelledOnShutdown() async throws {
+        let probe = InterruptProbe()
+        let key = ServiceKey<SlowShutdownService>(id: "benign")
+        let benign = SlowShutdownService(duration: .zero)
+        let (logger, errors) = errorCapturingLogger()
+        let (runner, graph) = try makeRunner(
+            descriptors: [EntryDescriptor(key) { _ in benign }],
+            gracefulShutdownTimeout: .seconds(5),
+            logger: logger
+        )
+        let trigger = LifecycleService(
+            label: "trigger", mode: .task, service: StartThenFinishService(probe: probe)
+        )
+
+        let thrown = Mutex<(any Error)?>(nil)
+        let (finished, elapsed) = await finishesWithin {
+            do {
+                try await runner.run(
+                    requiredServices: [],
+                    mode: .task,
+                    lifecycleServices: [trigger],
+                    execute: { _ in
+                        probe.started.withLock { $0 = true }
+                        do {
+                            try await Task.sleep(for: .seconds(2), clock: .continuous)
+                        } catch {
+                            probe.interrupted.withLock { $0 = true }
+                            throw error
+                        }
+                    }
+                )
+            } catch {
+                thrown.withLock { $0 = error }
+            }
+        }
+
+        #expect(finished, "run() must return once the shutdown cancels execute")
+        guard finished else { return }
+        #expect(elapsed < .seconds(1), "cancellation is prompt, not the full 2 s sleep; took \(elapsed)")
+        #expect(probe.interrupted.withLock { $0 }, "execute(with:) must have observed cancellation")
+        #expect(thrown.withLock { $0 } is CommandInterruptedError,
+                "expected CommandInterruptedError, got \(String(describing: thrown.withLock { $0 }))")
+        #expect(graph.state(of: "benign") == .stopped, "the graph still drains during an interrupt")
+        #expect(errors.all.isEmpty, "an interrupt is a clean stop, not a hang; got \(errors.all)")
+    }
+
+    @Test("On interrupt the graph drains gracefully — its shutdown() is not already cancelled")
+    func graphDrainsGracefullyOnInterrupt() async throws {
+        let probe = InterruptProbe()
+        let key = ServiceKey<CancellationObservingShutdownService>(id: "observer")
+        let observer = CancellationObservingShutdownService()
+        let (logger, errors) = errorCapturingLogger()
+        let (runner, graph) = try makeRunner(
+            descriptors: [EntryDescriptor(key) { _ in observer }],
+            gracefulShutdownTimeout: .seconds(5),
+            logger: logger
+        )
+        let trigger = LifecycleService(
+            label: "trigger", mode: .task, service: StartThenFinishService(probe: probe)
+        )
+
+        let thrown = Mutex<(any Error)?>(nil)
+        let (finished, _) = await finishesWithin {
+            do {
+                try await runner.run(
+                    requiredServices: [],
+                    mode: .task,
+                    lifecycleServices: [trigger],
+                    execute: { _ in
+                        probe.started.withLock { $0 = true }
+                        try await Task.sleep(for: .seconds(2), clock: .continuous)
+                    }
+                )
+            } catch {
+                thrown.withLock { $0 = error }
+            }
+        }
+
+        #expect(finished)
+        guard finished else { return }
+        #expect(thrown.withLock { $0 } is CommandInterruptedError,
+                "got \(String(describing: thrown.withLock { $0 }))")
+        #expect(graph.state(of: "observer") == .stopped)
+        #expect(observer.cancelledAtShutdown.withLock { $0 } == false,
+                "the graph must drain gracefully on interrupt, not be cancelled; shutdown() saw isCancelled=\(String(describing: observer.cancelledAtShutdown.withLock { $0 }))")
+        #expect(errors.all.isEmpty, "got \(errors.all)")
+    }
+
+    @Test("A CancellationError execute throws for its own reasons — no shutdown — is not relabelled")
+    func spontaneousCancellationErrorIsNotRelabelled() async throws {
+        let key = ServiceKey<SlowShutdownService>(id: "benign")
+        let (logger, _) = errorCapturingLogger()
+        let (runner, _) = try makeRunner(
+            descriptors: [EntryDescriptor(key) { _ in SlowShutdownService(duration: .zero) }],
+            gracefulShutdownTimeout: .seconds(5),
+            logger: logger
+        )
+
+        let thrown = Mutex<(any Error)?>(nil)
+        let (finished, _) = await finishesWithin {
+            do {
+                try await runner.run(
+                    requiredServices: [], mode: .task, execute: { _ in throw CancellationError() }
+                )
+            } catch {
+                thrown.withLock { $0 = error }
+            }
+        }
+
+        #expect(finished)
+        guard finished else { return }
+        let error = thrown.withLock { $0 }
+        #expect(error is CancellationError,
+                "a self-thrown CancellationError must propagate as-is; got \(String(describing: error))")
+        #expect(!(error is CommandInterruptedError),
+                "it must not be relabelled when no graceful shutdown is in progress")
     }
 }

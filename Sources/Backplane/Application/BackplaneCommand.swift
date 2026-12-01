@@ -301,6 +301,19 @@ public protocol TaskCommand: BackplaneCommand {
     /// Called after all required services have been started. When this
     /// method returns or throws, the service group is gracefully shut
     /// down.
+    ///
+    /// It runs as a service inside the group, so a graceful shutdown while
+    /// it is still running — a `SIGINT`/`SIGTERM`, or the group shutting
+    /// down for any other reason — cancels its task. Make the body
+    /// cancellation-aware (`Task.sleep` and `checkCancellation()` throw on
+    /// cancellation; cancellation-honouring clients abort their work): it
+    /// should stop and throw. A body that surfaces `CancellationError` is
+    /// reported as ``CommandInterruptedError``; a client that throws its own
+    /// cancellation error (postgres-nio's `PSQLError`, say) still aborts the
+    /// command with a non-zero exit but keeps that error. Either way the
+    /// process exits non-zero. A body that ignores cancellation keeps
+    /// running until it finishes on its own — the framework will not abandon
+    /// work in progress.
     func execute(with context: BackplaneContext) async throws
 }
 

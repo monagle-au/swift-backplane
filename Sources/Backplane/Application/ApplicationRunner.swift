@@ -92,6 +92,15 @@ struct ApplicationRunner: Sendable {
             }
             var cfg = ServiceGroupConfiguration.ServiceConfiguration(service: executionService)
             cfg.successTerminationBehavior = .gracefullyShutdownGroup
+            // A thrown error — a failed `execute`, or the `CommandInterruptedError`
+            // an interrupted one raises — must drain the graph and bootstrap
+            // services *gracefully* (patiently, bounded by the cap), the same
+            // clean teardown a successful command gets, so exporters flush and
+            // entries stop in order. The library default (`.cancelGroup`) would
+            // instead cancel the whole group, starting every `shutdown()`
+            // already-cancelled; the error is still recorded and rethrown, so
+            // the process still exits non-zero.
+            cfg.failureTerminationBehavior = .gracefullyShutdownGroup
             serviceConfigs.append(cfg)
         }
 

@@ -60,7 +60,7 @@ public actor ServiceGraph {
     /// When it elapses the inner group cancels its adapters, and an adapter
     /// whose `shutdown()` has not returned stops waiting for it: the call
     /// keeps running in a task nobody awaits, the entry is logged at
-    /// `.error` and marked `.failed`, and the remaining entries are still
+    /// `.error` and marked `.stopped`, and the remaining entries are still
     /// shut down (each with up to ``shutdownTimeout``). ``run()`` then
     /// throws ``ShutdownTimedOutError`` naming the abandoned entries. The
     /// cap therefore holds even for a `shutdown()` that ignores
@@ -1357,7 +1357,7 @@ extension ServiceGraph: ServiceLifecycle.Service {
     /// entry's `shutdown()` only as long as the inner group lets it. If
     /// the group cancels the adapter — because ``gracefulShutdownTimeout``
     /// elapsed, or the outer group was cancelled — a `shutdown()` that has
-    /// not returned is abandoned (logged at `.error`, entry `.failed`),
+    /// not returned is abandoned (logged at `.error`, entry `.stopped`),
     /// and once every adapter has returned `run()` throws
     /// ``ShutdownTimedOutError`` naming the abandoned entries. The process
     /// exits non-zero instead of sleeping on a call that will never

@@ -40,6 +40,10 @@ from `1.0.0` onwards.
 - `ServiceGraph.gracefulShutdownTimeout` and `ServiceGraph.shutdownTimeout`
   are now public read-only properties.
 
+- **`CommandInterruptedError`** — thrown when a `TaskCommand`'s
+  `execute(with:)` is cancelled by a graceful shutdown before it finishes.
+  ArgumentParser prints its description and exits with status 1.
+
 ### Changed
 
 - **A task command can no longer hang at exit.** Once `execute(with:)` has
@@ -47,8 +51,9 @@ from `1.0.0` onwards.
   command's `gracefulShutdownTimeout` (30 seconds by default). When the cap
   elapses the group cancels its adapters, and an adapter whose `shutdown()`
   has not returned stops waiting for it — the call keeps running in a task
-  nobody awaits, the entry is logged at `.error` by id and marked `.failed`
-  — while the remaining entries are still shut down in order. The graph
+  nobody awaits, the entry is logged at `.error` by id and marked `.stopped`
+  (not `.failed`, which would invite a recovery supervisor to rebuild it
+  mid-exit) — while the remaining entries are still shut down in order. The graph
   then throws `ShutdownTimedOutError` naming the abandoned entries, so the
   process exits with status 1 instead of sleeping at 0 % CPU until it is
   killed. Behind that, the runner holds a hard deadline of the cap plus the
@@ -59,6 +64,29 @@ from `1.0.0` onwards.
   property. Previously a `shutdown()` that never returned, such as a
   wrapper awaiting a run task that never finished, left a finished task
   command's process alive indefinitely, ignoring SIGTERM, until SIGKILL.
+
+- **A running task command now stops on graceful shutdown.**
+  `execute(with:)` runs under `cancelWhenGracefulShutdown`, so a
+  `SIGINT`/`SIGTERM` — or any other graceful shutdown of the group, such as
+  another `.task` service finishing — now cancels it instead of being
+  ignored while it keeps running. A cancellation-aware body unwinds and the
+  framework reports `CommandInterruptedError`, so the process exits
+  non-zero. This is a behaviour change: `execute(with:)` already ran with
+  the group's graceful-shutdown task-local, so a command that used
+  `withGracefulShutdownHandler` / `gracefulShutdown()` to finish its current
+  unit and return normally (exit 0) worked before and is now cancelled
+  mid-unit; if it lets the cancellation propagate it exits non-zero. A body
+  that ignores cancellation keeps running until it finishes on its own — the
+  framework does not abandon work in progress. No opt-out is provided.
+
+- **A task command's end always drains the graph gracefully.** However an
+  `execute(with:)` ends — returns, throws, or is interrupted — the graph and
+  bootstrap services are now shut down *gracefully* (patiently, bounded by
+  `gracefulShutdownTimeout`), so exporters flush and entries stop in order.
+  Previously only a clean return drained gracefully; a *failed*
+  `execute(with:)` cancelled the group, starting every `shutdown()`
+  already-cancelled. The thrown error is still rethrown, so the exit stays
+  non-zero.
 
 ### Fixed
 
@@ -74,6 +102,13 @@ from `1.0.0` onwards.
   rather than awaited forever. This applies on both the cap path and when
   the outer group is cancelled (a signal, a failed `execute(with:)`), so a
   cancelled group with a stuck service no longer never-returns.
+
+- **`SIGINT`/`SIGTERM` now interrupt a running task command.** Previously
+  `CommandExecutionService.run()` only awaited `execute(with:)`, so a
+  termination signal triggered the group's graceful shutdown but nothing
+  forwarded it to the command: a long-running task ran on through repeated
+  Ctrl-C until `SIGKILL`. It is now cancelled promptly, exits non-zero, and
+  names the interruption. See the behaviour-change note under *Changed*.
 
 ## [2.5.0] — 2026-11-16
 

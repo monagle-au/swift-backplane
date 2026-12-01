@@ -131,9 +131,12 @@ package struct ServiceGraphEntryAdapter: ServiceLifecycle.Service {
     /// While the adapter is not cancelled, this waits for `shutdown()` as
     /// long as the service needs: a graceful stop is not rushed. The inner
     /// `ServiceGroup` ends that patience by cancelling this task — when the
-    /// graph's `gracefulShutdownTimeout` elapses, or the outer group is
-    /// cancelled (a signal, a failed `execute(with:)`). On that
-    /// cancellation `shutdown()` is cancelled too, so a *cooperative*
+    /// graph's `gracefulShutdownTimeout` elapses, or the whole run is
+    /// cancelled (the task-command runner's hard deadline, or a cancelled
+    /// `run()`). A signal, a failed `execute(with:)`, or an interrupted one
+    /// instead drains the graph *gracefully*, so those reach this patient
+    /// path, not the cancelled one. On cancellation `shutdown()` is
+    /// cancelled too, so a *cooperative*
     /// teardown — one that returns when its `Task.sleep` or
     /// `cancelOnGracefulShutdown` throws — unwinds and the entry stops
     /// cleanly. It is then given a bounded grace (``cancelledShutdownTimeout``)
@@ -174,8 +177,9 @@ package struct ServiceGraphEntryAdapter: ServiceLifecycle.Service {
 
         let result = await withTaskCancellationHandler {
             // Already cancelled on entry (the group was cancelled before
-            // this entry's turn, e.g. a failed execute): start the grace at
-            // once rather than waiting for a cancellation that has passed.
+            // this entry's turn, e.g. the task-command runner's hard
+            // deadline fired): start the grace at once rather than waiting
+            // for a cancellation that has passed.
             if Task.isCancelled { beginGrace() }
             return await gate.wait()
         } onCancel: {
