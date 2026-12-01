@@ -88,6 +88,37 @@ public protocol BackplaneCommand: AsyncParsableCommand {
     /// ``TaskCommand`` rather than setting this directly.
     var lifecycleMode: ServiceLifecycleMode { get }
 
+    /// How long the framework waits for the service graph to shut down
+    /// gracefully before it stops waiting on whatever has not finished.
+    /// `nil` means no bound.
+    ///
+    /// Defaults to 30 seconds when ``lifecycleMode`` is `.task` and to
+    /// `nil` when it is `.persistent`. A task command has a natural end —
+    /// `execute(with:)` returned — after which the only thing between the
+    /// process and its exit is the services' `shutdown()` calls; one that
+    /// never returns (a pool whose run loop never finishes, a client
+    /// awaiting a task that ignores cancellation) would otherwise leave
+    /// the process sleeping at 0 % CPU until something kills it. A
+    /// persistent command drains on a signal and the platform's own grace
+    /// period already bounds it, so its behaviour is unchanged unless it
+    /// opts in.
+    ///
+    /// The value becomes the graph's ``ServiceGraph/gracefulShutdownTimeout``.
+    /// When it elapses the service whose `shutdown()` has not returned is
+    /// abandoned and logged at `.error` by id, the remaining services are
+    /// still stopped, and `run()` throws ``ShutdownTimedOutError`` — the
+    /// process exits with status 1. In task mode the runner also holds a
+    /// hard deadline of this value plus the graph's `shutdownTimeout`
+    /// (30 seconds) after `execute(with:)` finishes, in case something
+    /// outside the graph, such as a bootstrap lifecycle service, is what
+    /// hangs. Override to lengthen or shorten the budget, or return `nil`
+    /// to wait without limit:
+    ///
+    /// ```swift
+    /// var gracefulShutdownTimeout: Duration? { .seconds(120) }
+    /// ```
+    var gracefulShutdownTimeout: Duration? { get }
+
     /// Build a ``BootstrapPlan`` from this command's parsed flags, the
     /// application's `ConfigReader`, and the active ``Environment``.
     ///
@@ -116,6 +147,12 @@ extension BackplaneCommand {
     /// Default lifecycle mode — persistent.
     public var lifecycleMode: ServiceLifecycleMode { .persistent }
 
+    /// Default graceful-shutdown budget — 30 seconds in task mode, none in
+    /// persistent mode. See the protocol requirement.
+    public var gracefulShutdownTimeout: Duration? {
+        lifecycleMode == .task ? .seconds(30) : nil
+    }
+
     /// Default empty bootstrap plan — leaves global subsystems on their
     /// library defaults. Apps that want CLI-flag-driven log levels,
     /// telemetry endpoints, or metadata providers override this method.
@@ -138,7 +175,8 @@ extension BackplaneCommand {
     /// 4. Constructs the application's root `Logger`.
     /// 5. Calls `App.services()` for explicit descriptors, materialises
     ///    defaults for ``BackplaneService``-conforming keys reachable
-    ///    from ``requiredServices``, and builds a ``ServiceGraph``.
+    ///    from ``requiredServices``, and builds a ``ServiceGraph`` whose
+    ///    graceful shutdown is capped by ``gracefulShutdownTimeout``.
     /// 6. Creates an `ApplicationRunner` and invokes its `run`,
     ///    passing the plan's ``BootstrapPlan/lifecycleServices`` so
     ///    things like an OTel exporter run alongside graph entries.
@@ -158,7 +196,8 @@ extension BackplaneCommand {
         let graph = try ServiceGraph(
             descriptors: descriptors,
             logger: logger,
-            config: config
+            config: config,
+            gracefulShutdownTimeout: gracefulShutdownTimeout
         )
 
         let runner = ApplicationRunner(
@@ -234,6 +273,15 @@ public protocol PersistentCommand: BackplaneCommand {}
 /// Implement ``execute(with:)`` to run your task logic. When the
 /// closure returns (or throws), the framework gracefully shuts down all
 /// running services.
+///
+/// The shutdown is bounded. By default a task command's
+/// ``BackplaneCommand/gracefulShutdownTimeout`` is 30 seconds: a service
+/// whose `shutdown()` has not returned by then is abandoned and logged at
+/// `.error` by id, the remaining services are still stopped, and `run()`
+/// throws ``ShutdownTimedOutError``, so the process exits with status 1
+/// rather than sleeping forever on a call that will never return.
+/// Override the property to change the budget, or return `nil` to wait
+/// without limit.
 ///
 /// ```swift
 /// struct Migrate: TaskCommand {

@@ -116,6 +116,7 @@ upper-snake-case env var (`postgres.host` → `POSTGRES_HOST`,
 | `postgres.pool.connectionIdleTimeoutSeconds` | Int | (NIO default) |                                                |
 | `postgres.connectTimeoutSeconds`          | Int    | (NIO default) |                                                |
 | `postgres.statementTimeoutSeconds`        | Int    | unset       | When set, sent as `statement_timeout` startup parameter (milliseconds). `0` disables explicitly. |
+| `postgres.shutdownTimeoutSeconds`         | Int    | `10`        | How long `shutdown()` waits for `PostgresClient.run()` to return after cancelling it before abandoning the run loop with an error log. See ``BackplanePostgresService/shutdown()``. |
 
 > Note: the TLS keys moved in 2.0.0 — they were previously flat at the
 > entry scope (`postgres.base`, `postgres.minimumTLSVersion`,

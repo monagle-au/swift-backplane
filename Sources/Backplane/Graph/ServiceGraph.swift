@@ -37,19 +37,34 @@ public actor ServiceGraph {
     /// factories can call `context.config?.scoped(to: "myservice")`.
     private let config: ConfigReader?
 
-    /// How long to allow a draining generation's `shutdown()` to run before
-    /// cancelling its task. Configurable so tests can use short timeouts.
-    private let shutdownTimeout: Duration
+    /// How long the graph waits on a `shutdown()` it cannot wait on
+    /// gracefully: a drained generation's after a restart, and an adapted
+    /// entry's once the inner `ServiceGroup` has cancelled the adapter
+    /// (the outer group was cancelled, or ``gracefulShutdownTimeout``
+    /// elapsed before that entry's turn). Past it the call is abandoned.
+    /// Configurable so tests can use short timeouts.
+    public let shutdownTimeout: Duration
 
     /// Cap on how long ``run()``'s inner `ServiceGroup` waits for every
     /// adapter's graceful shutdown before cancelling them. `nil` — the
     /// default, matching `ServiceLifecycle`'s own — means no cap.
+    /// ``BackplaneCommand/gracefulShutdownTimeout`` sets it to 30 seconds
+    /// for task commands.
     ///
     /// Worth setting whenever the entries do real I/O in `shutdown()`,
     /// which integrations typically do: closing a socket, sending a
     /// protocol-level disconnect, releasing a lease. A `shutdown()` that
     /// blocks — an MQTT DISCONNECT to a broker that is already gone, say —
     /// stalls the inner group indefinitely without this.
+    ///
+    /// When it elapses the inner group cancels its adapters, and an adapter
+    /// whose `shutdown()` has not returned stops waiting for it: the call
+    /// keeps running in a task nobody awaits, the entry is logged at
+    /// `.error` and marked `.failed`, and the remaining entries are still
+    /// shut down (each with up to ``shutdownTimeout``). ``run()`` then
+    /// throws ``ShutdownTimedOutError`` naming the abandoned entries. The
+    /// cap therefore holds even for a `shutdown()` that ignores
+    /// cancellation, such as one awaiting a run task that never finishes.
     ///
     /// **Set it below the *outer* group's `maximumGracefulShutdownDuration`
     /// to be useful at all.** Whichever fires first wins, and the outer
@@ -58,7 +73,7 @@ public actor ServiceGraph {
     /// shut its entries down gracefully on its own terms. The library
     /// cannot know the application's budget, hence a parameter rather than
     /// a guessed default.
-    private let gracefulShutdownTimeout: Duration?
+    public let gracefulShutdownTimeout: Duration?
 
     /// Boot roots consulted by ``run()`` (the
     /// ``ServiceLifecycle/Service`` conformance) to prune the boot set
@@ -90,8 +105,9 @@ public actor ServiceGraph {
     ///   - gracefulShutdownTimeout: cap on the inner `ServiceGroup`'s
     ///     graceful-shutdown wait in ``run()``; `nil` (default) means no
     ///     cap. Set it below the outer group's own cap — see the property.
-    ///   - shutdownTimeout: bound on a drained generation's
-    ///     `shutdown()` before the graph cancels it.
+    ///   - shutdownTimeout: bound on a `shutdown()` the graph cannot wait
+    ///     on gracefully — a drained generation's, or an adapted entry's
+    ///     after its adapter was cancelled — before the call is abandoned.
     ///   - subgroupPolicies: per-tag overrides. Tags absent from
     ///     this map fall back to the stock policy: ``SubgroupPolicy/core``
     ///     for ``SubgroupTag/core``, ``SubgroupPolicy/integrations`` for
@@ -1337,6 +1353,16 @@ extension ServiceGraph: ServiceLifecycle.Service {
     /// is no need to wait and see whether `run()` returns.
     /// `ServiceLifecycleIntegrationTests` pins this.
     ///
+    /// **When `run()` throws at shutdown.** An adapter waits for its
+    /// entry's `shutdown()` only as long as the inner group lets it. If
+    /// the group cancels the adapter — because ``gracefulShutdownTimeout``
+    /// elapsed, or the outer group was cancelled — a `shutdown()` that has
+    /// not returned is abandoned (logged at `.error`, entry `.failed`),
+    /// and once every adapter has returned `run()` throws
+    /// ``ShutdownTimedOutError`` naming the abandoned entries. The process
+    /// exits non-zero instead of sleeping on a call that will never
+    /// return. `TaskShutdownBoundTests` pins this.
+    ///
     /// **Termination behaviours per adapter.** `failFast` subgroups map
     /// to `failureTerminationBehavior: .gracefullyShutdownGroup` —
     /// a failure cascades to draining the whole graph. `degraded`
@@ -1390,9 +1416,20 @@ extension ServiceGraph: ServiceLifecycle.Service {
         // (i.e. is in `.starting` with a live handle). Skip entries that
         // landed in `.failed` (factory threw) — they're terminal and have
         // nothing for the adapter to drive.
+        let abandonedShutdowns = AbandonedShutdownLedger()
+        // Grace an adapter gives a cancelled shutdown() to unwind before
+        // abandoning it. Never longer than the graceful budget itself — once
+        // the cap has elapsed, a well-behaved teardown needs only a moment
+        // to respond to cancellation, not a second full timeout.
+        let abandonGrace = gracefulShutdownTimeout.map { Swift.min($0, shutdownTimeout) } ?? shutdownTimeout
         var configurations: [ServiceGroupConfiguration.ServiceConfiguration] = []
         for entry in entries.values where entry.currentState == .starting {
-            let adapter = ServiceGraphEntryAdapter(entry: entry, logger: logger)
+            let adapter = ServiceGraphEntryAdapter(
+                entry: entry,
+                logger: logger,
+                abandonedShutdowns: abandonedShutdowns,
+                cancelledShutdownTimeout: abandonGrace
+            )
             let policy = self.policy(for: entry.descriptor.subgroup)
             let failureBehavior: ServiceGroupConfiguration.ServiceConfiguration.TerminationBehavior =
                 (policy.failure == .failFast) ? .gracefullyShutdownGroup : .ignore
@@ -1427,5 +1464,32 @@ extension ServiceGraph: ServiceLifecycle.Service {
         innerConfiguration.maximumGracefulShutdownDuration = gracefulShutdownTimeout
         let inner = ServiceGroup(configuration: innerConfiguration)
         try await inner.run()
+
+        // Every adapter has returned, but not necessarily because every
+        // `shutdown()` did. Report the ones that were abandoned so the
+        // process exits non-zero with their names rather than pretending
+        // the stop was clean. An error thrown by `inner.run()` itself has
+        // already propagated above; the adapters logged their own
+        // abandonments on the way.
+        let abandoned = abandonedShutdowns.entryIDs
+        if !abandoned.isEmpty {
+            throw ShutdownTimedOutError(entryIDs: abandoned, timeout: gracefulShutdownTimeout)
+        }
+    }
+
+    /// Ids of the entries that have not stopped: those still `.starting`,
+    /// `.running`, `.degraded` or `.replacing`, sorted. Read without an
+    /// actor hop so a caller bounding ``run()`` from outside can name what
+    /// it is giving up on.
+    package nonisolated func unstoppedEntryIDs() -> [String] {
+        entries.values
+            .filter { entry in
+                switch entry.currentState {
+                case .starting, .running, .degraded, .replacing: return true
+                case .unconfigured, .stopped, .failed: return false
+                }
+            }
+            .map(\.descriptor.id)
+            .sorted()
     }
 }

@@ -6,6 +6,7 @@
 #if BACKPLANE_POSTGRES
 
 import Backplane
+import Configuration
 import Logging
 import PostgresNIO
 import Synchronization
@@ -19,8 +20,8 @@ import Synchronization
 /// of the service. This wrapper adapts it to the
 /// `ManagedService` two-phase contract used by `ServiceGraph`:
 /// `start()` spawns the client's run loop in a detached task and
-/// returns immediately; `shutdown()` cancels the task and awaits its
-/// termination.
+/// returns immediately; `shutdown()` cancels the task and awaits it,
+/// for at most ``shutdownTimeout``.
 ///
 /// Because the type conforms to `BackplaneService`, declaring
 /// `\.postgres` in a command's `requiredServices` is all it takes — no
@@ -34,6 +35,7 @@ import Synchronization
 /// - `postgres.password`
 /// - `postgres.database`
 /// - `postgres.unixSocketPath` (optional, mutually exclusive with host/port)
+/// - `postgres.shutdownTimeoutSeconds` (default `10`) — see ``shutdownTimeout``
 ///
 /// TLS options are read under the `tls.` sub-scope (`postgres.tls.mode`,
 /// `postgres.tls.minimumVersion`, `postgres.tls.maximumVersion`,
@@ -73,10 +75,37 @@ public final class BackplanePostgresService: BackplaneService, @unchecked Sendab
     /// `ManagedService` wrappers.
     public var inner: PostgresClient { client }
 
+    /// How long ``shutdown()`` waits for `PostgresClient.run()` to return
+    /// after cancelling it before giving up on it. See ``shutdown()``.
+    public let shutdownTimeout: Duration
+
+    /// ``shutdownTimeout`` when neither the initialiser nor the entry's
+    /// config says otherwise: 10 seconds. Closing a pool's connections
+    /// takes milliseconds, so this is generous, and it sits well inside
+    /// the graph's own 30-second cap so the pool-specific error is logged
+    /// first.
+    public static let defaultShutdownTimeout: Duration = .seconds(10)
+
+    /// Config key, in the entry's scope, that sets ``shutdownTimeout`` in
+    /// whole seconds (`postgres.shutdownTimeoutSeconds` for the stock key).
+    public static let shutdownTimeoutSecondsKey: ConfigKey = "shutdownTimeoutSeconds"
+
+    private let logger: Logger
     private let runTask: Mutex<Task<Void, Never>?> = Mutex(nil)
 
-    public init(client: PostgresClient) {
+    /// - Parameters:
+    ///   - client: the client whose run loop this service owns.
+    ///   - shutdownTimeout: bound on ``shutdown()``'s wait for the run
+    ///     loop to return; see there.
+    ///   - logger: where an abandoned run loop is reported.
+    public init(
+        client: PostgresClient,
+        shutdownTimeout: Duration = BackplanePostgresService.defaultShutdownTimeout,
+        logger: Logger = Logger(label: "backplane.postgres")
+    ) {
         self.client = client
+        self.shutdownTimeout = shutdownTimeout
+        self.logger = logger
     }
 
     /// Build a client from the entry's config scope. The reader in
@@ -86,7 +115,13 @@ public final class BackplanePostgresService: BackplaneService, @unchecked Sendab
         let config = try context.requireConfig()
         let pgConfig = PostgresClient.Configuration(config: config)
         let client = PostgresClient(configuration: pgConfig, backgroundLogger: context.logger)
-        return BackplanePostgresService(client: client)
+        let shutdownTimeout = config.int(forKey: shutdownTimeoutSecondsKey)
+            .map { Duration.seconds($0) } ?? defaultShutdownTimeout
+        return BackplanePostgresService(
+            client: client,
+            shutdownTimeout: shutdownTimeout,
+            logger: context.logger
+        )
     }
 
     /// Spawn the underlying client's run loop. Returns immediately.
@@ -97,20 +132,44 @@ public final class BackplanePostgresService: BackplaneService, @unchecked Sendab
         runTask.withLock { $0 = task }
     }
 
-    /// Cancel the run task and await its completion. Bounded by the
-    /// graph's draining grace period; if `PostgresClient.run()` hangs
-    /// past the grace, the graph cancels the surrounding task and the
-    /// generation is leaked at the task level — see
-    /// `docs/design/backplane.md` §7 "Recovering from a stuck
-    /// instance".
+    /// Cancel the run task and wait for it — but not past ``shutdownTimeout``.
+    ///
+    /// Cancelling the task makes `PostgresClient.run()` force the pool to
+    /// shut down. In postgres-nio 1.33.3 that closes every connection and
+    /// finishes the pool's event stream when the last connection reports
+    /// itself closed, after which `run()` returns — normally within
+    /// milliseconds. The wait is bounded because that return is only as
+    /// certain as the last close notification: a connection that never
+    /// reports closing, or a pool task that never finishes, leaves `run()`
+    /// pending forever, and `await task.value` cannot be interrupted by
+    /// cancelling this call. Without a bound the graph's adapter, the
+    /// service group and the process would wait with it.
+    ///
+    /// When the bound elapses the run loop is abandoned — it keeps running
+    /// in its task — an error naming this service's logger is recorded,
+    /// and this method returns so the rest of the graph can stop. The
+    /// entry then counts as stopped and the process exit status is
+    /// unaffected: the work was done and the hang was handled here. A hang
+    /// that outlives this bound is caught by the graph's
+    /// ``Backplane/ServiceGraph/gracefulShutdownTimeout``, which does fail
+    /// the process with ``Backplane/ShutdownTimedOutError``.
     public func shutdown() async {
         let task = runTask.withLock { (state: inout Task<Void, Never>?) -> Task<Void, Never>? in
             let captured = state
             state = nil
             return captured
         }
-        task?.cancel()
-        await task?.value
+        guard let task else { return }
+        task.cancel()
+        let outcome = await BoundedWait.run(timeout: shutdownTimeout, abandonOnCancellation: false) {
+            await task.value
+        }
+        if outcome != .completed {
+            logger.error(
+                "PostgresClient.run() did not return within \(shutdownTimeout) of being cancelled; abandoning the pool's run loop so shutdown can proceed",
+                metadata: ["shutdownTimeout": "\(shutdownTimeout)"]
+            )
+        }
     }
 }
 
