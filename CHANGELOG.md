@@ -8,6 +8,108 @@ from `1.0.0` onwards.
 
 ## [Unreleased]
 
+### Added
+
+- **`BackplaneCommand.gracefulShutdownTimeout`** — how long the framework
+  waits for the service graph to shut down once the command is done before
+  it stops waiting on whatever has not finished. Defaults to 30 seconds for
+  `TaskCommand`s and to `nil` (no bound) for `PersistentCommand`s. Override
+  the property to change the budget, or return `nil` to wait without
+  limit. The value becomes the graph's `gracefulShutdownTimeout`.
+
+- **`ShutdownTimedOutError`** — thrown by `ServiceGraph.run()`, once its
+  inner group has finished, when at least one entry's `shutdown()` was
+  abandoned, and by the task-mode runner when the whole service group has
+  not finished within its deadline after `execute(with:)` returned. Carries
+  the abandoned entry ids and the budget that ran out; its description
+  names them, and is what ArgumentParser prints before exiting with
+  status 1.
+
+- **`BackplanePostgresService.shutdownTimeout`** — `shutdown()` now waits
+  for `PostgresClient.run()` to return for at most this long: 10 seconds by
+  default, settable through `init(client:shutdownTimeout:logger:)` or the
+  entry-scoped `shutdownTimeoutSeconds` config key
+  (`postgres.shutdownTimeoutSeconds` for the stock key). When it elapses
+  the pool's run loop is abandoned and an error is logged through the
+  entry's logger; the entry still counts as stopped. postgres-nio's
+  `ConnectionPool.run()` returns only once its event stream is finished by
+  the last connection reporting closed, and `await task.value` cannot be
+  interrupted by cancelling the caller, so without the bound a run loop
+  that never finishes held the adapter, the group and the process.
+
+- `ServiceGraph.gracefulShutdownTimeout` and `ServiceGraph.shutdownTimeout`
+  are now public read-only properties.
+
+- **`CommandInterruptedError`** — thrown when a `TaskCommand`'s
+  `execute(with:)` is cancelled by a graceful shutdown before it finishes.
+  ArgumentParser prints its description and exits with status 1.
+
+### Changed
+
+- **A task command can no longer hang at exit.** Once `execute(with:)` has
+  returned or thrown, the graph's inner `ServiceGroup` is capped by the
+  command's `gracefulShutdownTimeout` (30 seconds by default). When the cap
+  elapses the group cancels its adapters, and an adapter whose `shutdown()`
+  has not returned stops waiting for it — the call keeps running in a task
+  nobody awaits, the entry is logged at `.error` by id and marked `.stopped`
+  (not `.failed`, which would invite a recovery supervisor to rebuild it
+  mid-exit) — while the remaining entries are still shut down in order. The graph
+  then throws `ShutdownTimedOutError` naming the abandoned entries, so the
+  process exits with status 1 instead of sleeping at 0 % CPU until it is
+  killed. Behind that, the runner holds a hard deadline of the cap plus the
+  graph's `shutdownTimeout` on the whole group, for a hang outside the
+  graph such as a bootstrap lifecycle service that ignores cancellation.
+  Persistent commands are unchanged by default — a SIGTERM drain is already
+  bounded by the platform's grace period — and opt in by overriding the
+  property. Previously a `shutdown()` that never returned, such as a
+  wrapper awaiting a run task that never finished, left a finished task
+  command's process alive indefinitely, ignoring SIGTERM, until SIGKILL.
+
+- **A running task command now stops on graceful shutdown.**
+  `execute(with:)` runs under `cancelWhenGracefulShutdown`, so a
+  `SIGINT`/`SIGTERM` — or any other graceful shutdown of the group, such as
+  another `.task` service finishing — now cancels it instead of being
+  ignored while it keeps running. A cancellation-aware body unwinds and the
+  framework reports `CommandInterruptedError`, so the process exits
+  non-zero. This is a behaviour change: `execute(with:)` already ran with
+  the group's graceful-shutdown task-local, so a command that used
+  `withGracefulShutdownHandler` / `gracefulShutdown()` to finish its current
+  unit and return normally (exit 0) worked before and is now cancelled
+  mid-unit; if it lets the cancellation propagate it exits non-zero. A body
+  that ignores cancellation keeps running until it finishes on its own — the
+  framework does not abandon work in progress. No opt-out is provided.
+
+- **A task command's end always drains the graph gracefully.** However an
+  `execute(with:)` ends — returns, throws, or is interrupted — the graph and
+  bootstrap services are now shut down *gracefully* (patiently, bounded by
+  `gracefulShutdownTimeout`), so exporters flush and entries stop in order.
+  Previously only a clean return drained gracefully; a *failed*
+  `execute(with:)` cancelled the group, starting every `shutdown()`
+  already-cancelled. The thrown error is still rethrown, so the exit stays
+  non-zero.
+
+### Fixed
+
+- `ServiceGraphEntryAdapter` no longer waits unboundedly on a `shutdown()`
+  that ignores cancellation. Awaiting another task's value is not
+  interrupted by cancelling the awaiting task, so cancelling the adapter —
+  which is all a `ServiceGroup` deadline does — could not unblock it. The
+  adapter now forwards cancellation into `shutdown()`: a cooperative
+  teardown (one that returns when its `Task.sleep` or
+  `cancelOnGracefulShutdown` throws) unwinds and the entry stops cleanly, as
+  before. One that ignores cancellation is given a bounded grace —
+  `min(gracefulShutdownTimeout, shutdownTimeout)` — and then abandoned
+  rather than awaited forever. This applies on both the cap path and when
+  the outer group is cancelled (a signal, a failed `execute(with:)`), so a
+  cancelled group with a stuck service no longer never-returns.
+
+- **`SIGINT`/`SIGTERM` now interrupt a running task command.** Previously
+  `CommandExecutionService.run()` only awaited `execute(with:)`, so a
+  termination signal triggered the group's graceful shutdown but nothing
+  forwarded it to the command: a long-running task ran on through repeated
+  Ctrl-C until `SIGKILL`. It is now cancelled promptly, exits non-zero, and
+  names the interruption. See the behaviour-change note under *Changed*.
+
 ## [2.5.0] — 2026-11-16
 
 ### Added

@@ -66,6 +66,7 @@ integrations they don't use.
 - ``ServiceState``
 - ``ServiceFault``
 - ``ServiceGraphError``
+- ``ShutdownTimedOutError``
 
 ### Managed services
 

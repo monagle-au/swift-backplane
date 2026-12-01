@@ -214,6 +214,15 @@ struct MyApp: BackplaneApplication {
 `swift run my-app hello` runs the task and exits; `swift run
 my-app` (or `swift run my-app serve`) runs the persistent service.
 
+A task exits even when a service cannot stop. After `execute(with:)`
+returns, the graph has ``BackplaneCommand/gracefulShutdownTimeout`` —
+30 seconds by default — to shut down. A `shutdown()` that has not
+returned by then is abandoned and logged at `.error` by service id,
+the remaining services still stop in order, and the command throws
+``ShutdownTimedOutError``, so the process exits with status 1 rather
+than sleeping until something kills it. Override the property on the
+command to change the budget, or return `nil` to wait without limit.
+
 ## Drive bootstrap from CLI flags
 
 To add `--log-level` and pick a log format, compose the supplied

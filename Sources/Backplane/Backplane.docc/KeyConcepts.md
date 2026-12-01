@@ -67,7 +67,12 @@ Two specialisations capture the common shapes:
   listeners.
 - ``TaskCommand`` — services come up, `execute(with:)` runs to
   completion, the group shuts down gracefully. Suits database
-  migrations, scheduled jobs, ad-hoc backfills.
+  migrations, scheduled jobs, ad-hoc backfills. The shutdown is
+  bounded by ``BackplaneCommand/gracefulShutdownTimeout`` (30 seconds
+  by default): a service whose `shutdown()` never returns is abandoned
+  and logged at `.error` by id, and `run()` throws
+  ``ShutdownTimedOutError`` so the process exits with status 1 instead
+  of hanging.
 
 The distinction is carried by ``ServiceLifecycleMode``, a
 per-command property: ``BackplaneCommand`` defaults `lifecycleMode`
