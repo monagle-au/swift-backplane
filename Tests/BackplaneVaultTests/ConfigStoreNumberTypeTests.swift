@@ -125,25 +125,133 @@ struct ConfigStoreNumberTypeTests {
         #expect(reader.bool(forKey: "zero") == nil)
     }
 
-    /// A `Double` with no fractional part is a different defect from #23 and
-    /// is not fixed by it: `JSONSerialization` writes `1.0` as `1`, so the
-    /// file no longer says it was a `Double` and it is read back as an `Int`.
-    /// Recorded here so the gap is visible; remove `withKnownIssue` when the
-    /// writer keeps the type.
-    @Test("A whole-number Double does not yet survive reopening")
-    func wholeNumberDoubleAfterReopen() async throws {
+    // MARK: - Whole-number doubles (#25)
+
+    /// `JSONSerialization` writes `1.0` as `1`, which reads back as an
+    /// `Int`. The writer has to keep the fractional part in the file, and
+    /// keep it there when a later write rewrites the whole document.
+    private static let wholeDoubles: [(key: String, value: Double)] = [
+        ("double.zero", 0.0),
+        ("double.one", 1.0),
+        ("double.twenty", 20.0),
+        ("double.minusThree", -3.0),
+        ("double.large", 1e16),
+        ("double.huge", 1e20),
+    ]
+
+    private func writeWholeDoubles(to store: ConfigStore) async throws {
+        for (key, value) in Self.wholeDoubles {
+            try await store.set(value, forKey: key)
+        }
+        try await store.set(1, forKey: "int.one")
+        // Written last: see `writeAll(to:)`.
+        try await store.set("end", forKey: "marker")
+    }
+
+    private func expectWholeDoubles(
+        in store: ConfigStore,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) {
+        let reader = store.reader
+        for (key, value) in Self.wholeDoubles {
+            #expect(reader.double(forKey: ConfigKey(key)) == value, "\(key)", sourceLocation: sourceLocation)
+            #expect(reader.int(forKey: ConfigKey(key)) == nil, "\(key)", sourceLocation: sourceLocation)
+            #expect(reader.bool(forKey: ConfigKey(key)) == nil, "\(key)", sourceLocation: sourceLocation)
+        }
+        #expect(reader.int(forKey: "int.one") == 1, sourceLocation: sourceLocation)
+        #expect(reader.double(forKey: "int.one") == nil, sourceLocation: sourceLocation)
+    }
+
+    @Test("A whole-number Double survives the re-sync a later write causes")
+    func wholeDoubleSurvivesResync() async throws {
+        let tmpDir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let store = try makeStore(path: tmpDir.appendingPathComponent("config.json").path)
+
+        try await writeWholeDoubles(to: store)
+
+        expectWholeDoubles(in: store)
+    }
+
+    @Test("A whole-number Double survives reopening the store")
+    func wholeDoubleSurvivesReopen() async throws {
+        let tmpDir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let path = tmpDir.appendingPathComponent("config.json").path
+
+        try await writeWholeDoubles(to: try makeStore(path: path))
+
+        expectWholeDoubles(in: try makeStore(path: path))
+    }
+
+    @Test("A whole-number Double survives reload()")
+    func wholeDoubleSurvivesReload() async throws {
+        let tmpDir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let store = try makeStore(path: tmpDir.appendingPathComponent("config.json").path)
+
+        try await writeWholeDoubles(to: store)
+        try await store.reload()
+
+        expectWholeDoubles(in: store)
+    }
+
+    /// Every write rewrites the whole document from a fresh read of the
+    /// file, so a `Double` another store wrote earlier reaches the writer as
+    /// a decoded number, not as a Swift `Double`. It must be written back as
+    /// a `Double`, or the first write to any other key undoes it.
+    @Test("A whole-number Double survives another store rewriting the file")
+    func wholeDoubleSurvivesRewriteByAnotherStore() async throws {
+        let tmpDir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let path = tmpDir.appendingPathComponent("config.json").path
+
+        try await writeWholeDoubles(to: try makeStore(path: path))
+
+        let second = try makeStore(path: path)
+        try await second.set("other", forKey: "unrelated")
+        try await second.remove(key: "unrelated")
+        expectWholeDoubles(in: second)
+
+        expectWholeDoubles(in: try makeStore(path: path))
+    }
+
+    /// swift-corelibs-foundation decodes an integer of 19 digits or more
+    /// below zero as a decimal number that reports itself as floating point.
+    /// It is still an integer, and must not be taken for a `Double`.
+    @Test("A long negative Int stays an Int", arguments: [-1_000_000_000_000_000_000, Int.min, Int.max])
+    func longIntStaysInt(value: Int) async throws {
         let tmpDir = makeTempDir()
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         let path = tmpDir.appendingPathComponent("config.json").path
 
         let store = try makeStore(path: path)
-        try await store.set(1.0, forKey: "double.whole")
-        #expect(store.reader.double(forKey: "double.whole") == 1.0)
+        try await store.set(value, forKey: "int.long")
+        try await store.set("end", forKey: "marker")
+        #expect(store.reader.int(forKey: "int.long") == value)
+        #expect(store.reader.double(forKey: "int.long") == nil)
 
         let reopened = try makeStore(path: path)
-        withKnownIssue("The file holds 1, which is read back as an Int") {
-            #expect(reopened.reader.double(forKey: "double.whole") == 1.0)
-        }
-        #expect(reopened.reader.bool(forKey: "double.whole") == nil)
+        try await reopened.set("again", forKey: "marker")
+        #expect(reopened.reader.int(forKey: "int.long") == value)
+        #expect(reopened.reader.double(forKey: "int.long") == nil)
+    }
+
+    @Test("A number written with a fraction or exponent in the file is a Double")
+    func fileLiteralDoubles() async throws {
+        let tmpDir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let path = tmpDir.appendingPathComponent("config.json").path
+        try Data(#"{"whole": 20.0, "exponent": 1e3, "integer": 20}"#.utf8)
+            .write(to: URL(fileURLWithPath: path))
+
+        let reader = try makeStore(path: path).reader
+
+        #expect(reader.double(forKey: "whole") == 20.0)
+        #expect(reader.int(forKey: "whole") == nil)
+        #expect(reader.double(forKey: "exponent") == 1000.0)
+        #expect(reader.int(forKey: "exponent") == nil)
+        #expect(reader.int(forKey: "integer") == 20)
+        #expect(reader.double(forKey: "integer") == nil)
     }
 }
