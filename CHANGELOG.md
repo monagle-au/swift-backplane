@@ -8,6 +8,19 @@ from `1.0.0` onwards.
 
 ## [Unreleased]
 
+### Fixed
+
+- **An `Int` stored as 0 or 1 stays an `Int` in the file-backed
+  `ConfigStore`** (#23). Once the store had read its JSON file back (on
+  reopen, on `reload()`, and for every other key after a later write), an
+  integer 0 or 1 became a `Bool`, so `reader.int(forKey:)` returned `nil`
+  for it. A value read from the file is now a `Bool` only when the file
+  holds a JSON `true` or `false`. Booleans the store wrote are stored as
+  `true`/`false` and read as before. A file edited by hand to hold `1` or
+  `0` where a `Bool` is read no longer reads as one: write `true` or
+  `false`. Stores over a `ConfigPersistence` and in-memory stores were not
+  affected.
+
 ## [2.6.0] — 2026-12-02
 
 ### Added

@@ -667,15 +667,35 @@ public actor ConfigStoreBackend {
     /// ``DecryptingConfigProvider`` handles decryption on read so that
     /// plaintext only exists briefly during access.
     private static func toConfigValue(_ value: Any, encryption: any ConfigEncryption) -> ConfigValue {
-        // Bool must be checked before Int — NSNumber from JSONSerialization
-        // matches both `as Int` and `as Bool`, so whichever comes first wins.
+        // A JSON boolean is told from a JSON number by what the decoded
+        // `NSNumber` is, not by a cast. `JSONSerialization` hands back an
+        // `NSNumber` for both, and a number holding 0 or 1 casts to `Bool`
+        // as readily as `true` or `false` cast to `Int`, so no ordering of
+        // `as Bool` and `as Int` can keep both right: with `Bool` first, an
+        // `Int` stored as 0 or 1 came back as a `Bool` (#23).
+        let isJSONBoolean: Bool
+        if let number = value as? NSNumber {
+            #if canImport(Darwin)
+            // Booleans are `CFBoolean`; every other number is a `CFNumber`.
+            isJSONBoolean = CFGetTypeID(number) == CFBooleanGetTypeID()
+            #else
+            // swift-corelibs-foundation has two boolean `NSNumber`s, one for
+            // each value, and decodes JSON `true` and `false` to exactly those
+            // objects. (`objCType` would not do: an `Int8` number reports "c"
+            // as well.)
+            isJSONBoolean = number === NSNumber(value: true) || number === NSNumber(value: false)
+            #endif
+        } else {
+            isJSONBoolean = false
+        }
+
         switch value {
         case let s as String:
             if encryption.isEncrypted(s) {
                 return ConfigValue(.string(s), isSecret: true)
             }
             return ConfigValue(.string(s), isSecret: false)
-        case let b as Bool:
+        case let b as Bool where isJSONBoolean:
             return ConfigValue(.bool(b), isSecret: false)
         case let i as Int:
             return ConfigValue(.int(i), isSecret: false)
