@@ -21,6 +21,20 @@ from `1.0.0` onwards.
   `false`. Stores over a `ConfigPersistence` and in-memory stores were not
   affected.
 
+- **A whole-number `Double` stays a `Double` in the file-backed
+  `ConfigStore`** (#25). `1.0` was written to the JSON file as `1`, so
+  once the store had read the file back it was an `Int` and
+  `reader.double(forKey:)` returned `nil` for it. `ConfigWriter` now writes
+  such a value with its fractional part (`1.0`, `1e+16`), and keeps it so
+  when a later write to another key rewrites the file; a number the file
+  holds with a fraction or an exponent is read as a `Double`. Three things
+  follow. A whole-number `Double` an older version already wrote as `1`
+  stays an `Int` until it is written again. A file edited by hand to hold
+  `20.0` or `1e3` where an `Int` is read no longer reads as one: write
+  `20`. And `ConfigWriter.write` throws `ConfigWriterError.invalidFormat`
+  for a NaN or an infinity instead of handing it to `JSONSerialization`.
+  The rest of the file's layout is unchanged.
+
 ## [2.6.0] — 2026-12-02
 
 ### Added

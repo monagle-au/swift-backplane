@@ -673,7 +673,13 @@ public actor ConfigStoreBackend {
         // as readily as `true` or `false` cast to `Int`, so no ordering of
         // `as Bool` and `as Int` can keep both right: with `Bool` first, an
         // `Int` stored as 0 or 1 came back as a `Bool` (#23).
+        //
+        // A number written with a fraction or an exponent (`1.0`, `1e3`) is
+        // likewise a `Double` by what the decoded number is: it casts to
+        // `Int` whenever its value is whole, so the `Int` cast below would
+        // take a `Double` the store wrote as `1.0` for an `Int` (#25).
         let isJSONBoolean: Bool
+        var jsonDouble: Double?
         if let number = value as? NSNumber {
             #if canImport(Darwin)
             // Booleans are `CFBoolean`; every other number is a `CFNumber`.
@@ -685,6 +691,12 @@ public actor ConfigStoreBackend {
             // as well.)
             isJSONBoolean = number === NSNumber(value: true) || number === NSNumber(value: false)
             #endif
+            // A decimal number is left to the casts below: it reports itself
+            // as floating point, but swift-corelibs-foundation decodes a long
+            // negative integer as one, exactly.
+            if !isJSONBoolean, !(number is NSDecimalNumber), String(cString: number.objCType) == "d" {
+                jsonDouble = number.doubleValue
+            }
         } else {
             isJSONBoolean = false
         }
@@ -697,6 +709,8 @@ public actor ConfigStoreBackend {
             return ConfigValue(.string(s), isSecret: false)
         case let b as Bool where isJSONBoolean:
             return ConfigValue(.bool(b), isSecret: false)
+        case _ where jsonDouble != nil:
+            return ConfigValue(.double(jsonDouble!), isSecret: false)
         case let i as Int:
             return ConfigValue(.int(i), isSecret: false)
         case let d as Double:
