@@ -8,6 +8,8 @@ from `1.0.0` onwards.
 
 ## [Unreleased]
 
+## [2.6.1] — 2026-12-28
+
 ### Fixed
 
 - **An `Int` stored as 0 or 1 stays an `Int` in the file-backed
@@ -870,7 +872,8 @@ follow strict SemVer.
 - Swift 6.2+
 - macOS 15+
 
-[Unreleased]: https://github.com/monagle-au/swift-backplane/compare/v2.6.0...HEAD
+[Unreleased]: https://github.com/monagle-au/swift-backplane/compare/v2.6.1...HEAD
+[2.6.1]: https://github.com/monagle-au/swift-backplane/compare/v2.6.0...v2.6.1
 [2.6.0]: https://github.com/monagle-au/swift-backplane/compare/v2.5.0...v2.6.0
 [2.5.0]: https://github.com/monagle-au/swift-backplane/compare/v2.4.0...v2.5.0
 [2.4.0]: https://github.com/monagle-au/swift-backplane/compare/v2.3.0...v2.4.0
